@@ -1,0 +1,35 @@
+# Triển khai trên máy chủ GPU NVIDIA (cần cài nvidia-container-toolkit):
+#   1. Tải trọng số lần đầu: bash models/download_models.sh
+#   2. Khởi chạy API GPU:    docker compose up -d --build
+#   3. Chạy batch CLI GPU:   docker compose run --rm --entrypoint python api main.py /app/data --pair-pages
+
+services:
+  api:
+    build: .
+    image: ${API_IMAGE:-vietocr-gpkd}
+    container_name: ${API_CONTAINER_NAME:-vietocr-gpkd}
+    environment:
+      VIETOCR_DEVICE: ${VIETOCR_DEVICE:-cuda}
+      VIETOCR_STRICT_GPU: ${VIETOCR_STRICT_GPU:-0}
+      VIETOCR_MODEL: ${VIETOCR_MODEL:-vgg_transformer}
+      PDF_DPI: ${PDF_DPI:-300}
+      MAX_PREPROCESS_PIXELS: ${MAX_PREPROCESS_PIXELS:-40000000}
+      LOG_DIR: /app/logs
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_BACKUP_COUNT: ${LOG_BACKUP_COUNT:-5}
+      TZ: ${TZ:-Asia/Ho_Chi_Minh}
+    volumes:
+      - ./models:/app/models
+      - ./logs:/app/logs
+      - ${DATA_DIR:-./data}:/app/data:ro
+      - ${OUTPUT_DIR:-./output_flow}:/app/output_flow
+    ports:
+      - "${API_PORT:-8002}:8000"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: ${GPU_COUNT:-all}
+              capabilities: [gpu]
+    restart: unless-stopped

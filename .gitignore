@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Biến môi trường & bí mật
+.env
+.env.*
+!.env.example
+.secret
+
+# Trọng số model (tải riêng bằng models/download_models.sh)
+models/*
+!models/download_models.sh
+
+# Dữ liệu giấy tờ thật & kết quả chạy (chứa thông tin cá nhân, không đưa lên Git)
+data/
+input/
+output_flow/
+out/
+*_out/
+logs/
+*.log
+*.csv
+
+# Ảnh / PDF lẻ ngoài thư mục
+*.pdf
+*.jpg
+*.jpeg
+*.png
+*.bmp
+*.webp
+*.tif
+*.tiff
+text.txt
+
+# Công cụ IDE
+.claude/
+.vscode/
+.idea/

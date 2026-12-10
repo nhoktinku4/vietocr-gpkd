@@ -1,0 +1,23 @@
+# Cài PyTorch bản GPU CUDA 12.4 trước:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+# Sau đó cài các thư viện bên dưới:
+#   pip install -r requirements.txt
+
+opencv-python-headless>=4.10.0
+numpy>=1.26.0
+pillow>=10.0.0
+pymupdf>=1.24.0
+pyyaml>=6.0
+vietocr>=0.3.13
+onnxruntime-gpu>=1.19.0
+rapidocr-onnxruntime>=1.4.0
+pyclipper>=1.3.0
+shapely>=2.0.0
+accelerate>=0.33.0
+huggingface_hub>=0.25.0
+docling-ibm-models>=3.10.0,<4.0.0
+transformers>=4.45.0
+httpx>=0.27.0
+fastapi>=0.115.0
+uvicorn>=0.30.0
+python-multipart>=0.0.9
