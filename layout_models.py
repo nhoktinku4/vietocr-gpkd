@@ -13,11 +13,18 @@ from typing import Any
 
 import cv2
 import numpy as np
-import onnxruntime as ort
 import pyclipper
 from PIL import Image
 from shapely.geometry import Polygon
+# Nạp torch TRƯỚC onnxruntime để các thư viện động cuDNN/cuBLAS của PyTorch sẵn sàng cho onnxruntime-gpu
 import torch
+import onnxruntime as ort
+
+if hasattr(ort, "preload_dlls"):
+    try:
+        ort.preload_dlls()
+    except Exception:  # noqa: BLE001
+        pass
 
 from logger import logger
 from preprocess import ink_mask, warp_crop
@@ -29,6 +36,10 @@ def resolve_device(requested: str | None = None) -> tuple[str, int | None]:
     """Chuẩn hóa thiết bị chạy model (mặc định ưu tiên GPU 'cuda').
     Trả về (torch_device_str, cuda_device_id_or_None).
     """
+    # Giới hạn luồng CPU PyTorch (4-6 luồng) để tránh bão đồng bộ 128-256 luồng OpenMP trên máy chủ A100/EPYC
+    cpu_threads = min(6, max(1, int(os.getenv("OMP_NUM_THREADS", "4"))))
+    torch.set_num_threads(cpu_threads)
+
     req = (requested or os.getenv("VIETOCR_DEVICE", "cuda")).strip().lower()
     if req == "cpu":
         return "cpu", None
@@ -254,8 +265,16 @@ class DBNetTextDetector:
         providers: list[Any] = []
         if device.startswith("cuda") and "CUDAExecutionProvider" in avail:
             providers.append(("CUDAExecutionProvider", {"device_id": int(gpu_id or 0)}))
+        elif device.startswith("cuda") and "CUDAExecutionProvider" not in avail:
+            logger.info(
+                "ONNX Runtime hiện chưa có CUDAExecutionProvider (chạy DBNet trên 4 luồng CPU). "
+                "Muốn bật GPU cho ONNX: pip uninstall -y onnxruntime onnxruntime-gpu && pip install onnxruntime-gpu"
+            )
         providers.append("CPUExecutionProvider")
-        self.sess = ort.InferenceSession(onnx_path, providers=providers)
+        sess_opts = ort.SessionOptions()
+        sess_opts.intra_op_num_threads = min(4, os.cpu_count() or 4)
+        sess_opts.inter_op_num_threads = 1
+        self.sess = ort.InferenceSession(onnx_path, sess_options=sess_opts, providers=providers)
         active_provider = self.sess.get_providers()[0]
         self.input_name = self.sess.get_inputs()[0].name
         self.limit_side = limit_side

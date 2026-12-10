@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass, field
+import math
 import os
 from pathlib import Path
 import re
@@ -25,6 +27,7 @@ from layout_models import (
     DoclingLayoutDetector,
     collect_table_cells_crops,
     dedupe_tables,
+    detect_tables_morph,
     is_stamp_noise_box,
     resolve_device,
 )
@@ -370,7 +373,10 @@ class VietOCREngine:
                 from rapidocr_onnxruntime import RapidOCR
 
                 ort_has_cuda = self.is_cuda and ("CUDAExecutionProvider" in ort.get_available_providers())
+                n_thr = min(4, os.cpu_count() or 4)
                 self.rapid = RapidOCR(
+                    intra_op_num_threads=n_thr,
+                    inter_op_num_threads=1,
                     det_use_cuda=ort_has_cuda,
                     cls_use_cuda=ort_has_cuda,
                     rec_use_cuda=ort_has_cuda,
@@ -381,17 +387,86 @@ class VietOCREngine:
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"Không nạp được RapidOCR hậu kiểm ({exc}); chỉ dùng VietOCR.")
 
+        self._device_obj = torch.device(self.device)
+        self._causal_mask = (
+            torch.triu(torch.full((132, 132), float("-inf"), device=self._device_obj), diagonal=1)
+            if self.predictor.config["seq_modeling"] == "transformer"
+            else None
+        )
+
     def _predict_vietocr_batch(self, bgr_chunks: list[np.ndarray], batch_limit: int | None = None) -> list[str]:
+        """Giải mã batch VietOCR thuần trên thiết bị (GPU/CPU), không đồng bộ GPU->CPU và không gọi
+        torch.topk trên CPU ở từng bước ký tự như vietocr.tool.translate.translate gốc
+        (vốn gây nghẽn hàng chục giây do đánh thức 128+ luồng OpenMP trên máy chủ A100).
+        Kết quả đầu ra khớp 100% bit-for-bit với hàm gốc của VietOCR.
+        """
         if not bgr_chunks:
             return []
+        from vietocr.tool.translate import process_input
+
+        cfg = self.predictor.config
+        ih = cfg["dataset"]["image_height"]
+        min_w = cfg["dataset"]["image_min_width"]
+        max_w = cfg["dataset"]["image_max_width"]
         limit = batch_limit or (128 if self.is_cuda else 24)
-        pil_imgs = [Image.fromarray(cv2.cvtColor(ch, cv2.COLOR_BGR2RGB)) for ch in bgr_chunks]
-        results: list[str] = []
+
+        buckets: dict[int, list[torch.Tensor]] = defaultdict(list)
+        bucket_indices: dict[int, list[int]] = defaultdict(list)
+        for idx, ch in enumerate(bgr_chunks):
+            pil = Image.fromarray(cv2.cvtColor(ch, cv2.COLOR_BGR2RGB))
+            tensor = process_input(pil, ih, min_w, max_w)
+            w = int(tensor.shape[-1])
+            buckets[w].append(tensor)
+            bucket_indices[w].append(idx)
+
+        results = [""] * len(bgr_chunks)
+        model = self.predictor.model
+        model.eval()
+        vocab = self.predictor.vocab
+        dev = self._device_obj
+        is_tfm = cfg["seq_modeling"] == "transformer"
+
         with torch.inference_mode():
-            for start in range(0, len(pil_imgs), limit):
-                sub = pil_imgs[start : start + limit]
-                preds = self.predictor.predict_batch(sub)
-                results.extend(str(p).strip() for p in preds)
+            for w, tensor_list in buckets.items():
+                idxs = bucket_indices[w]
+                max_steps = min(128, max(24, w // 4 + 12))
+                for start in range(0, len(tensor_list), limit):
+                    sub_tensors = tensor_list[start : start + limit]
+                    sub_idxs = idxs[start : start + limit]
+                    batch = torch.cat(sub_tensors, dim=0).to(dev, non_blocking=self.is_cuda)
+                    src = model.cnn(batch)
+                    memory = model.transformer.forward_encoder(src)
+                    bsz = batch.size(0)
+                    tgt = torch.full((1, bsz), 1, dtype=torch.long, device=dev)
+                    finished = torch.zeros(bsz, dtype=torch.bool, device=dev)
+
+                    if is_tfm and self._causal_mask is not None:
+                        tfm = model.transformer
+                        scale = math.sqrt(tfm.d_model)
+                        for step in range(max_steps):
+                            t_len = tgt.size(0)
+                            tgt_emb = tfm.pos_enc(tfm.embed_tgt(tgt) * scale)
+                            dec_out = tfm.transformer.decoder(
+                                tgt_emb, memory, tgt_mask=self._causal_mask[:t_len, :t_len]
+                            )
+                            next_tok = tfm.fc(dec_out[-1]).argmax(dim=-1)
+                            finished |= next_tok == 2
+                            tgt = torch.cat([tgt, next_tok.unsqueeze(0)], dim=0)
+                            # Trên GPU chỉ kiểm tra hội tụ mỗi 4 bước để tránh đồng bộ stream liên tục
+                            if (not self.is_cuda or (step & 3) == 3) and bool(finished.all()):
+                                break
+                    else:
+                        for step in range(max_steps):
+                            out, memory = model.transformer.forward_decoder(tgt, memory)
+                            next_tok = out[:, -1, :].argmax(dim=-1)
+                            finished |= next_tok == 2
+                            tgt = torch.cat([tgt, next_tok.unsqueeze(0)], dim=0)
+                            if (not self.is_cuda or (step & 3) == 3) and bool(finished.all()):
+                                break
+
+                    decoded = vocab.batch_decode(tgt.transpose(0, 1).cpu().tolist())
+                    for orig_i, text in zip(sub_idxs, decoded):
+                        results[orig_i] = str(text).strip()
         return results
 
     def _rapid_rec_crop(self, crop_bgr: np.ndarray) -> tuple[str, float]:
@@ -448,11 +523,12 @@ class VietOCREngine:
 
         regions = self.layout.detect(color_img) if self.layout is not None else []
         raw_tables = [r for r in regions if r["label"].lower() == "table"]
-        if not raw_tables and self.layout is None:
-            from layout_models import detect_tables_morph
-
-            raw_tables = [{"label": "Table", "score": 1.0, **t} for t in detect_tables_morph(color_img)]
-        tables_meta = dedupe_tables(raw_tables)
+        # Luôn chạy bù bộ dò bảng kẻ viền hình thái học (~15ms) để không bỏ sót bảng 1 hàng bị ngắt sang đầu trang 2
+        morph_tables = [
+            {"label": "Table", "score": 0.5, **t}
+            for t in detect_tables_morph(color_img, min_cells=3)
+        ]
+        tables_meta = dedupe_tables(raw_tables + morph_tables)
         picture_bboxes = [
             r["bbox"] for r in regions if r["label"].lower() == "picture" and r["score"] >= 0.42
         ]

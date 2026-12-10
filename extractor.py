@@ -177,6 +177,7 @@ def format_place(s: str | None) -> str | None:
     if not fixed:
         return None
     # Sửa lỗi riêng hay gặp do bóng mờ/nền trên địa danh
+    fixed = re.sub(r"\b[ÁÀẢÃẠÂẤẦẨẪẬ]p(?=\s+[A-ZĐÀ-Ỹ0-9])", "Ấp", fixed)
     fixed = re.sub(r"\bPhú Thọ Hoà\b", "Phú Thọ Hoà", fixed)
     fixed = re.sub(r"\bXã Tính Phong\b", "Xã Tịnh Phong", fixed)
     fixed = re.sub(r"\bPhan Huy [IT]ch\)?\b", "Phan Huy Ích,", fixed)
@@ -588,9 +589,10 @@ def build_person_dict(raw_p: dict[str, str], is_representative: bool) -> dict[st
     return base
 
 
-MONEY_CELL_RE = re.compile(r"^\d{1,3}(?:[.,]\d{3}){2,}$")
-PCT_CELL_RE = re.compile(r"^\d{1,3}(?:[,.]\d{1,4})?\s*%?$")
-ID_CELL_RE = re.compile(r"^\d{8,13}$")
+MONEY_SUB_RE = re.compile(r"(?<!\d)(\d{1,3}(?:[.,]\d{3}){2,})(?!\d)")
+PCT_SUB_RE = re.compile(r"^\D*(\d{1,3}(?:[,.]\d{1,4})?\s*%?)\D*$")
+ID_SUB_RE = re.compile(r"(?<!\d)(\d{8,13})(?!\d)")
+STT_CELL_RE = re.compile(r"^\W*(\d{1,3})\W*$")
 ADDR_HINT_RE = re.compile(r"\b(xa|phuong|huyen|quan|tinh|thanh pho|thon|ap|khu pho|duong|viet nam)\b")
 NATIONS_MAP = {
     norm(n): n
@@ -601,10 +603,124 @@ NATIONS_MAP = {
 }
 
 
+def _parse_single_member_row(
+    cells_clean: list[str],
+    col_map: dict[str, int],
+) -> tuple[bool, dict[str, Any]]:
+    """Phân tích 1 hàng của bảng thành viên; kết hợp vị trí cột theo tiêu đề và nhận dạng mẫu nội dung
+    (chịu được nhiễu ký tự thừa ở ô số tiền như '27.000.000.000 z' hoặc mất số STT).
+    Trả về (has_explicit_stt, member_dict).
+    """
+    has_stt = False
+    i_stt = col_map.get("stt", 0)
+    if i_stt < len(cells_clean) and STT_CELL_RE.match(cells_clean[i_stt]):
+        has_stt = True
+
+    item: dict[str, Any] = {}
+
+    # 1. Ưu tiên đọc theo cột đã xác định từ dòng tiêu đề bảng (nếu có)
+    def cell_at(key: str) -> str:
+        idx = col_map.get(key, -1)
+        return cells_clean[idx] if 0 <= idx < len(cells_clean) else ""
+
+    if "von" in col_map:
+        m_von = MONEY_SUB_RE.search(cell_at("von").replace(" ", ""))
+        if m_von:
+            item["phan_von_gop"] = m_von.group(1)
+    if "ty_le" in col_map:
+        c_tl = cell_at("ty_le").strip()
+        m_tl = PCT_SUB_RE.match(c_tl)
+        if m_tl and not MONEY_SUB_RE.search(c_tl):
+            val_num = float(m_tl.group(1).rstrip("% ").replace(",", "."))
+            if val_num <= 100.0:
+                item["ty_le"] = m_tl.group(1).strip()
+    if "giay_to" in col_map:
+        m_id = ID_SUB_RE.search(cell_at("giay_to").replace(" ", ""))
+        if m_id:
+            item["so_giay_to_(CMND/CCCD)"] = m_id.group(1)
+    if "ten" in col_map:
+        c_ten = re.sub(r"^\d+\s+", "", cell_at("ten")).strip()
+        if c_ten and not re.search(r"\d{3,}", c_ten):
+            item["ho_ten"] = upper_if_mostly(c_ten)
+    if "dia_chi" in col_map:
+        c_dc = cell_at("dia_chi")
+        if c_dc:
+            item["dia_chi_thuong_tru"] = format_place(c_dc)
+    if "ghi_chu" in col_map:
+        c_gc = cell_at("ghi_chu")
+        if c_gc:
+            item["ghi_chu"] = c_gc
+
+    # 2. Quét bù các ô còn lại phòng khi bảng bị lệch cột hoặc không có dòng tiêu đề (trang 2 nối tiếp)
+    used_indices = {i_stt} if has_stt else set()
+    for ci, cell in enumerate(cells_clean):
+        if not cell or ci in used_indices:
+            continue
+        compact = cell.replace(" ", "")
+        m_money = MONEY_SUB_RE.search(compact)
+        if m_money and not item.get("phan_von_gop"):
+            item["phan_von_gop"] = m_money.group(1)
+            continue
+        m_id = ID_SUB_RE.search(compact)
+        if m_id and "." not in compact and "," not in compact and not item.get("so_giay_to_(CMND/CCCD)"):
+            item["so_giay_to_(CMND/CCCD)"] = m_id.group(1)
+            continue
+        m_pct = PCT_SUB_RE.match(cell.strip())
+        if m_pct and not m_money and not item.get("ty_le"):
+            try:
+                v_f = float(m_pct.group(1).rstrip("% ").replace(",", "."))
+                if 0 < v_f <= 100.0 and ("," in cell or "%" in cell or "." in cell or ci >= 3):
+                    item["ty_le"] = m_pct.group(1).strip()
+                    continue
+            except ValueError:
+                pass
+        if norm(cell) in NATIONS_MAP and not item.get("quoc_tich"):
+            item["quoc_tich"] = NATIONS_MAP[norm(cell)]
+        elif (ADDR_HINT_RE.search(norm(cell)) or ("/" in cell and re.search(r"\d", cell))) and not item.get("dia_chi_thuong_tru"):
+            item["dia_chi_thuong_tru"] = format_place(cell)
+        elif not item.get("ho_ten") and not re.search(r"\d", cell) and len(cell) >= 3:
+            clean_name = re.sub(r"^\d+\s+", "", cell).strip()
+            item["ho_ten"] = upper_if_mostly(clean_name)
+        elif (
+            ci == col_map.get("ghi_chu", -1)
+            and not item.get("ghi_chu")
+            and not m_money
+        ):
+            item["ghi_chu"] = cell
+
+    return has_stt, item
+
+
+def _detect_member_columns(header_row: list[str]) -> dict[str, int]:
+    col_map: dict[str, int] = {}
+    for idx, raw_c in enumerate(header_row):
+        h = norm(raw_c)
+        if not h:
+            continue
+        if h == "stt" or h.startswith("stt "):
+            col_map.setdefault("stt", idx)
+        elif any(k in h for k in ("ten thanh vien", "ten co dong", "ho va ten", "ho ten")):
+            col_map.setdefault("ten", idx)
+        elif any(k in h for k in ("ho khau", "thuong tru", "dia chi")):
+            col_map.setdefault("dia_chi", idx)
+        elif any(k in h for k in ("phan von", "von gop", "gia tri")):
+            col_map.setdefault("von", idx)
+        elif "ty le" in h or "%" in raw_c:
+            col_map.setdefault("ty_le", idx)
+        elif any(k in h for k in ("cmnd", "cccd", "chung thuc", "giay to", "msdn", "quyet dinh")):
+            col_map.setdefault("giay_to", idx)
+        elif "ghi chu" in h:
+            col_map.setdefault("ghi_chu", idx)
+    return col_map
+
+
 def parse_member_tables(tables: list[list[list[str]]]) -> list[dict[str, Any]]:
     """Đọc bảng Danh sách thành viên góp vốn / cổ đông sáng lập -> list chu_so_huu."""
     members: list[dict[str, Any]] = []
     continuing = False
+    last_col_map: dict[str, int] = {}
+    header_mentions_cmnd = False
+    header_mentions_cccd = False
 
     for table in tables:
         if not table:
@@ -614,13 +730,14 @@ def parse_member_tables(tables: list[list[list[str]]]) -> list[dict[str, Any]]:
             continuing = False
             continue
 
-        header_mentions_cmnd = "cmnd" in header_norm or "chung minh" in header_norm
-        header_mentions_cccd = "cccd" in header_norm or "can cuoc" in header_norm
-
         if any(k in header_norm for k in ("thanh vien", "co dong", "phan von", "von gop", "ho khau")):
+            last_col_map = _detect_member_columns(table[0])
+            header_mentions_cmnd = "cmnd" in header_norm or "chung minh" in header_norm
+            header_mentions_cccd = "cccd" in header_norm or "can cuoc" in header_norm
             data_rows = table[1:]
             continuing = True
-        elif continuing and table[0] and re.fullmatch(r"\d{1,3}", table[0][0].strip()):
+        elif continuing:
+            # Phần bảng nối tiếp sang trang 2 (không lặp lại dòng tiêu đề)
             data_rows = table
         else:
             continuing = False
@@ -628,48 +745,40 @@ def parse_member_tables(tables: list[list[list[str]]]) -> list[dict[str, Any]]:
 
         for row in data_rows:
             cells_clean = [clean_str(c) for c in row]
-            if not any(re.search(r"\d", c) for c in cells_clean):
+            if not any(cells_clean):
+                continue
+            has_stt, row_item = _parse_single_member_row(cells_clean, last_col_map)
+
+            # Kiểm tra xem hàng này là một thành viên mới hay chỉ là mảnh văn bản bị ngắt trang của hàng trước
+            has_own_identity = bool(
+                has_stt
+                or row_item.get("phan_von_gop")
+                or row_item.get("ty_le")
+                or row_item.get("so_giay_to_(CMND/CCCD)")
+                or (row_item.get("ho_ten") and (not members or members[-1].get("ho_ten")))
+            )
+
+            if not has_own_identity:
+                # Chỉ nối địa chỉ bị ngắt trang vào thành viên liền trước
+                if members and row_item.get("dia_chi_thuong_tru"):
+                    prev_addr = members[-1].get("dia_chi_thuong_tru") or ""
+                    members[-1]["dia_chi_thuong_tru"] = format_place(
+                        f"{prev_addr}, {row_item['dia_chi_thuong_tru']}".strip(", ")
+                    )
                 continue
 
-            if cells_clean and re.fullmatch(r"\d{1,3}", cells_clean[0]):
-                item: dict[str, Any] = {}
-                scan_cells = cells_clean[1:]
-            elif not members:
-                item = {}
-                scan_cells = cells_clean
-            else:
-                item = members.pop()
-                scan_cells = cells_clean
+            if not (row_item.get("ho_ten") or row_item.get("phan_von_gop") or row_item.get("so_giay_to_(CMND/CCCD)")):
+                continue
 
-            for cell in scan_cells:
-                if not cell:
-                    continue
-                compact_digits = cell.replace(" ", "")
-                if MONEY_CELL_RE.match(compact_digits) and not item.get("phan_von_gop"):
-                    item["phan_von_gop"] = compact_digits
-                elif ID_CELL_RE.match(compact_digits) and not item.get("so_giay_to_(CMND/CCCD)"):
-                    item["so_giay_to_(CMND/CCCD)"] = compact_digits
-                elif PCT_CELL_RE.match(compact_digits) and not item.get("ty_le"):
-                    item["ty_le"] = compact_digits
-                elif norm(cell) in NATIONS_MAP and not item.get("quoc_tich"):
-                    item["quoc_tich"] = NATIONS_MAP[norm(cell)]
-                elif (ADDR_HINT_RE.search(norm(cell)) or ("/" in cell and re.search(r"\d", cell))) and not item.get("dia_chi_thuong_tru"):
-                    item["dia_chi_thuong_tru"] = format_place(cell)
-                elif not item.get("ho_ten") and not re.search(r"\d", cell):
-                    # Loại chữ số STT nếu lỡ dính ở đầu tên
-                    clean_name = re.sub(r"^\d+\s+", "", cell).strip()
-                    item["ho_ten"] = upper_if_mostly(clean_name)
-                elif not item.get("ghi_chu"):
-                    item["ghi_chu"] = cell
-
-            if item.get("ho_ten") or item.get("phan_von_gop"):
-                id_val = item.get("so_giay_to_(CMND/CCCD)")
-                if id_val and not item.get("loai_giay_to"):
-                    if len(id_val) == 12 or header_mentions_cccd:
-                        item["loai_giay_to"] = "Căn cước công dân" if len(id_val) == 12 else normalize_id_doc_type(None, id_val)
-                    elif len(id_val) == 9 or header_mentions_cmnd:
-                        item["loai_giay_to"] = "Chứng minh nhân dân"
-                members.append(item)
+            id_val = row_item.get("so_giay_to_(CMND/CCCD)")
+            if id_val and not row_item.get("loai_giay_to"):
+                if len(id_val) == 12 or header_mentions_cccd:
+                    row_item["loai_giay_to"] = (
+                        "Căn cước công dân" if len(id_val) == 12 else normalize_id_doc_type(None, id_val)
+                    )
+                elif len(id_val) == 9 or header_mentions_cmnd:
+                    row_item["loai_giay_to"] = "Chứng minh nhân dân"
+            members.append(row_item)
 
     return members
 

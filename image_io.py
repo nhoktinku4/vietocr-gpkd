@@ -10,7 +10,7 @@ from typing import Iterator
 import cv2
 import numpy as np
 
-PDF_DPI = int(os.getenv("PDF_DPI", "300"))
+PDF_DPI = int(os.getenv("PDF_DPI", "220"))
 MAX_PREPROCESS_PIXELS = int(os.getenv("MAX_PREPROCESS_PIXELS", "40000000"))
 SUPPORTED_SUFFIXES = {".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"}
 
