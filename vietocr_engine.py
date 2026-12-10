@@ -71,6 +71,16 @@ def load_vietocr_predictor(
     beamsearch: bool = False,
 ):
     """Nạp Predictor của VietOCR, ưu tiên trọng số local để không phải tải lại từ internet."""
+    import sys
+    import types
+
+    # vietocr==0.3.13 kéo theo gdown==4.4.0 gọi 'import pkg_resources' (đã bị gỡ ở Python 3.12 + setuptools>=82),
+    # trong khi vietocr/tool/utils.py không hề dùng tới gdown. Chèn stub an toàn nếu gdown lỗi import.
+    try:
+        import gdown  # noqa: F401
+    except ModuleNotFoundError:
+        sys.modules.setdefault("gdown", types.ModuleType("gdown"))
+
     from vietocr.tool.config import Cfg
     from vietocr.tool.predictor import Predictor
 
