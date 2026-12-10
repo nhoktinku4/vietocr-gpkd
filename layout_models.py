@@ -20,6 +20,8 @@ from shapely.geometry import Polygon
 import torch
 import onnxruntime as ort
 
+if hasattr(ort, "set_default_logger_severity"):
+    ort.set_default_logger_severity(3)
 if hasattr(ort, "preload_dlls"):
     try:
         ort.preload_dlls()
@@ -55,7 +57,9 @@ def resolve_device(requested: str | None = None) -> tuple[str, int | None]:
             count = torch.cuda.device_count()
             if gpu_id < 0 or gpu_id >= count:
                 raise ValueError(f" Không tìm thấy GPU cuda:{gpu_id} (hệ thống có {count} GPU).")
-            torch.backends.cudnn.benchmark = True
+            # QUAN TRỌNG: PHẢI tắt cudnn.benchmark vì VietOCR có hàng chục chiều rộng ảnh động (W=40..570);
+            # bật benchmark khiến cuDNN chạy dò thuật toán vét cạn trên 16 tầng Conv cho MỖI kích thước mới (~1s/bucket -> chậm 40-60s/trang!).
+            torch.backends.cudnn.benchmark = False
             if hasattr(torch.backends.cuda, "matmul"):
                 torch.backends.cuda.matmul.allow_tf32 = True
             if hasattr(torch.backends.cudnn, "allow_tf32"):
@@ -264,7 +268,15 @@ class DBNetTextDetector:
         avail = ort.get_available_providers()
         providers: list[Any] = []
         if device.startswith("cuda") and "CUDAExecutionProvider" in avail:
-            providers.append(("CUDAExecutionProvider", {"device_id": int(gpu_id or 0)}))
+            providers.append(
+                (
+                    "CUDAExecutionProvider",
+                    {
+                        "device_id": int(gpu_id or 0),
+                        "cudnn_conv_algo_search": "HEURISTIC",
+                    },
+                )
+            )
         elif device.startswith("cuda") and "CUDAExecutionProvider" not in avail:
             logger.info(
                 "ONNX Runtime hiện chưa có CUDAExecutionProvider (chạy DBNet trên 4 luồng CPU). "

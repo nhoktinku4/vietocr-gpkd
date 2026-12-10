@@ -377,8 +377,8 @@ class VietOCREngine:
                 self.rapid = RapidOCR(
                     intra_op_num_threads=n_thr,
                     inter_op_num_threads=1,
-                    det_use_cuda=ort_has_cuda,
-                    cls_use_cuda=ort_has_cuda,
+                    det_use_cuda=False,
+                    cls_use_cuda=False,
                     rec_use_cuda=ort_has_cuda,
                 )
                 logger.info(
@@ -518,9 +518,12 @@ class VietOCREngine:
         save_debug: bool = True,
     ) -> PageOCRResult:
         """Chạy trọn luồng OCR cho 1 trang ảnh -> dòng văn bản theo thứ tự đọc + danh sách bảng."""
+        t0 = time.perf_counter()
         color_img, clean_img, skew_deg = prepare_page(raw_bgr)
+        t_prep = time.perf_counter() - t0
         h, w = clean_img.shape[:2]
 
+        t1 = time.perf_counter()
         regions = self.layout.detect(color_img) if self.layout is not None else []
         raw_tables = [r for r in regions if r["label"].lower() == "table"]
         # Luôn chạy bù bộ dò bảng kẻ viền hình thái học (~15ms) để không bỏ sót bảng 1 hàng bị ngắt sang đầu trang 2
@@ -529,11 +532,13 @@ class VietOCREngine:
             for t in detect_tables_morph(color_img, min_cells=3)
         ]
         tables_meta = dedupe_tables(raw_tables + morph_tables)
+        t_layout = time.perf_counter() - t1
         picture_bboxes = [
             r["bbox"] for r in regions if r["label"].lower() == "picture" and r["score"] >= 0.42
         ]
 
         # Che trắng vùng bảng trước khi chạy DBNet trên phần thân trang
+        t2 = time.perf_counter()
         body_clean = clean_img.copy()
         for t in tables_meta:
             tx, ty, tw, th = t["bbox"]
@@ -608,8 +613,16 @@ class VietOCREngine:
                         chunk_owners.append(("table", (ti, entry_idx)))
             parsed_tables_spec.append((ty, nr, nc, cell_entries))
 
+        t_det = time.perf_counter() - t2
+
         # Nhận dạng toàn bộ mảnh chữ (thân trang + mọi ô bảng) bằng VietOCR
+        t3 = time.perf_counter()
         predictions = self._predict_vietocr_batch(all_chunks)
+        t_rec = time.perf_counter() - t3
+        logger.info(
+            f"  Chi tiết {page_name}: prep={t_prep:.2f}s | layout={t_layout:.2f}s | "
+            f"dbnet={t_det:.2f}s | vietocr={t_rec:.2f}s ({len(all_chunks)} mảnh)"
+        )
 
         body_chunk_texts: dict[int, list[str]] = {}
         table_chunk_texts: dict[tuple[int, int], list[str]] = {}

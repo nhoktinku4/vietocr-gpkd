@@ -173,7 +173,7 @@ def upper_if_mostly(s: str | None) -> str | None:
 def format_place(s: str | None) -> str | None:
     if not s:
         return None
-    fixed = fix_words(clean_str(s), "admin")
+    fixed = fix_words(clean_str(s).replace(";", ","), "admin")
     if not fixed:
         return None
     # Sửa lỗi riêng hay gặp do bóng mờ/nền trên địa danh
@@ -603,6 +603,24 @@ NATIONS_MAP = {
 }
 
 
+def _clean_person_name(raw_cell: str) -> str:
+    """Làm sạch tên thành viên/cá nhân: bỏ số STT hoặc chữ số rác đơn lẻ lọt vào giữa họ tên."""
+    name = re.sub(r"^\d+\s+", "", raw_cell).strip()
+    name = re.sub(r"\s+\d+\s+", " ", name)
+    name = re.sub(r"\s+\d+$", "", name)
+    return re.sub(r"\s+", " ", name).strip(" ,.;:-")
+
+
+def _clean_member_note(raw_note: str) -> str | None:
+    """Lọc nhiễu hoa văn nền ở cột 'Ghi chú' (thường bị đọc nhầm thành 1 từ thường ngắn như 'ban', 'z')."""
+    note = raw_note.strip(" ,.;:-")
+    if not note:
+        return None
+    if len(note) <= 4 and note.islower() and not any(ch.isdigit() for ch in note):
+        return None
+    return note
+
+
 def _parse_single_member_row(
     cells_clean: list[str],
     col_map: dict[str, int],
@@ -639,7 +657,7 @@ def _parse_single_member_row(
         if m_id:
             item["so_giay_to_(CMND/CCCD)"] = m_id.group(1)
     if "ten" in col_map:
-        c_ten = re.sub(r"^\d+\s+", "", cell_at("ten")).strip()
+        c_ten = _clean_person_name(cell_at("ten"))
         if c_ten and not re.search(r"\d{3,}", c_ten):
             item["ho_ten"] = upper_if_mostly(c_ten)
     if "dia_chi" in col_map:
@@ -647,7 +665,7 @@ def _parse_single_member_row(
         if c_dc:
             item["dia_chi_thuong_tru"] = format_place(c_dc)
     if "ghi_chu" in col_map:
-        c_gc = cell_at("ghi_chu")
+        c_gc = _clean_member_note(cell_at("ghi_chu"))
         if c_gc:
             item["ghi_chu"] = c_gc
 
@@ -678,15 +696,18 @@ def _parse_single_member_row(
             item["quoc_tich"] = NATIONS_MAP[norm(cell)]
         elif (ADDR_HINT_RE.search(norm(cell)) or ("/" in cell and re.search(r"\d", cell))) and not item.get("dia_chi_thuong_tru"):
             item["dia_chi_thuong_tru"] = format_place(cell)
-        elif not item.get("ho_ten") and not re.search(r"\d", cell) and len(cell) >= 3:
-            clean_name = re.sub(r"^\d+\s+", "", cell).strip()
-            item["ho_ten"] = upper_if_mostly(clean_name)
+        elif not item.get("ho_ten") and not re.search(r"\d{2,}", cell) and len(cell) >= 3:
+            clean_name = _clean_person_name(cell)
+            if clean_name:
+                item["ho_ten"] = upper_if_mostly(clean_name)
         elif (
             ci == col_map.get("ghi_chu", -1)
             and not item.get("ghi_chu")
             and not m_money
         ):
-            item["ghi_chu"] = cell
+            c_gc = _clean_member_note(cell)
+            if c_gc:
+                item["ghi_chu"] = c_gc
 
     return has_stt, item
 
