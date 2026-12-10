@@ -87,6 +87,7 @@ def run_flow(
     dpi: int = PDF_DPI,
     pages_spec: str = "",
     save_debug: bool = True,
+    use_preprocess: bool | None = None,
     llm_extractor: LLMTextExtractor | None = None,
 ) -> dict[str, Any]:
     """OCR một giấy phép kinh doanh (1 file PDF/ảnh hoặc danh sách các file ảnh trang theo thứ tự)."""
@@ -112,7 +113,12 @@ def run_flow(
         for path in sources:
             for page_name, bgr in iter_images(path, dpi=dpi, selected_pages=selected_pages):
                 t_page = time.perf_counter()
-                page_res = engine.ocr_page(bgr, page_name=page_name, save_debug=save_debug)
+                page_res = engine.ocr_page(
+                    bgr,
+                    page_name=page_name,
+                    save_debug=save_debug,
+                    use_preprocess=use_preprocess,
+                )
                 logger.info(
                     f"Trang {page_name}: {len(page_res.lines)} dòng, {len(page_res.tables)} bảng, "
                     f"góc xoay={page_res.skew_angle:+.2f}° ({time.perf_counter() - t_page:.2f}s)"
@@ -309,6 +315,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Khi chạy batch thư mục: tự nhận diện trang ảnh tiếp nối (trang 2 không tiêu đề) để xuất thêm bản JSON gộp",
     )
     parser.add_argument(
+        "--no-preprocess",
+        "--no-prep",
+        dest="no_preprocess",
+        action="store_true",
+        help="Bỏ hoàn toàn bước tiền xử lý ảnh (không phóng to, không khử nền hoa văn, không xoay thẳng)",
+    )
+    parser.add_argument(
         "--no-docling",
         action="store_true",
         help="Tắt model Docling Layout Heron, chỉ dùng bộ dò bảng hình thái học OpenCV",
@@ -352,6 +365,7 @@ def main() -> int:
         device=args.device,
         use_docling=not args.no_docling,
         use_rapid_assist=not args.no_rapid,
+        use_preprocess=False if args.no_preprocess else None,
     )
     llm_ext = (
         LLMTextExtractor(base_url=args.llm_url, model=args.llm_model)

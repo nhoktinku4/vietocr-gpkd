@@ -471,7 +471,12 @@ def collect_table_cells_crops(
     """
     xs, ys, grid_mask = extract_table_grid(table_color_bgr)
     clean_no_lines = table_clean_bgr.copy()
-    clean_no_lines[grid_mask > 0] = 255
+    paper_bg = (
+        np.percentile(table_clean_bgr.reshape(-1, 3), 80, axis=0).astype(np.uint8)
+        if table_clean_bgr.ndim == 3 and table_clean_bgr.size > 0
+        else 255
+    )
+    clean_no_lines[grid_mask > 0] = paper_bg
 
     tboxes, _ = detector.detect(clean_no_lines)
     if len(xs) < 2 or len(ys) < 2:

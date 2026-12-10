@@ -40,6 +40,9 @@ bash models/download_models.sh
 # 3. Chạy OCR trên GPU (mặc định --device cuda)
 python main.py data --pair-pages
 
+# Bỏ qua bước tiền xử lý ảnh (đưa thẳng ảnh/PDF gốc vào model, phù hợp bản scan/PDF đã sạch)
+python main.py data --no-preprocess   # (hoặc viết tắt: --no-prep)
+
 # Ghép nhiều ảnh là các trang của cùng 1 giấy phép thành 1 JSON duy nhất
 python main.py data/trang_1.jpg data/trang_2.jpg
 

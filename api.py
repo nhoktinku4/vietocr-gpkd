@@ -46,6 +46,10 @@ def ocr(
     file: UploadFile | None = File(None, description="Một file ảnh hoặc PDF (tương thích client cũ)"),
     files: list[UploadFile] | None = File(None, description="Một hoặc nhiều ảnh là các trang của cùng 1 GPKD"),
     include_text: bool = Query(False, description="Trả kèm văn bản OCR thô (text.txt)"),
+    preprocess: bool | None = Query(
+        None,
+        description="Bật/tắt bước tiền xử lý ảnh (true/false); mặc định theo cấu hình VIETOCR_PREPROCESS của server",
+    ),
 ):
     uploads = list(files or [])
     if file is not None:
@@ -87,6 +91,7 @@ def ocr(
                     engine,
                     templates,
                     save_debug=False,
+                    use_preprocess=preprocess,
                 )
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from exc

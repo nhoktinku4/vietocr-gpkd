@@ -175,13 +175,17 @@ def prepare_vietocr_chunks(crop_bgr: np.ndarray, max_ratio: float = 15.0) -> lis
     pad_y = max(5, int(round(ih * 0.24)))
     pad_x = max(6, int(round(ih * 0.28)))
     full_h = ih + 2 * pad_y
+    if tight.ndim == 3:
+        bg_color = tuple(int(v) for v in np.percentile(tight.reshape(-1, 3), 85, axis=0))
+    else:
+        bg_color = (255, 255, 255)
 
     def split_tight(c_img: np.ndarray, c_bw: np.ndarray) -> list[np.ndarray]:
         _, cw = c_img.shape[:2]
         if (cw + 2 * pad_x) / full_h <= max_ratio:
             return [
                 cv2.copyMakeBorder(
-                    c_img, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_CONSTANT, value=(255, 255, 255)
+                    c_img, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_CONSTANT, value=bg_color
                 )
             ]
         col_ink = (c_bw > 0).sum(axis=0)
@@ -353,9 +357,18 @@ class VietOCREngine:
         device: str | None = None,
         use_docling: bool = True,
         use_rapid_assist: bool = True,
+        use_preprocess: bool | None = None,
         dbnet_limit: int = 1600,
     ) -> None:
         self.model_name = vietocr_model or os.getenv("VIETOCR_MODEL", "vgg_transformer")
+        if use_preprocess is None:
+            self.use_preprocess = os.getenv("VIETOCR_PREPROCESS", "1").strip().lower() not in (
+                "0",
+                "false",
+                "no",
+            )
+        else:
+            self.use_preprocess = bool(use_preprocess)
         requested_dev = device or os.getenv("VIETOCR_DEVICE", "cuda")
         self.device, self.gpu_id = resolve_device(requested_dev)
         self.is_cuda = self.device.startswith("cuda")
@@ -516,10 +529,15 @@ class VietOCREngine:
         raw_bgr: np.ndarray,
         page_name: str = "page_01",
         save_debug: bool = True,
+        use_preprocess: bool | None = None,
     ) -> PageOCRResult:
         """Chạy trọn luồng OCR cho 1 trang ảnh -> dòng văn bản theo thứ tự đọc + danh sách bảng."""
+        do_prep = self.use_preprocess if use_preprocess is None else bool(use_preprocess)
         t0 = time.perf_counter()
-        color_img, clean_img, skew_deg = prepare_page(raw_bgr)
+        if do_prep:
+            color_img, clean_img, skew_deg = prepare_page(raw_bgr)
+        else:
+            color_img, clean_img, skew_deg = raw_bgr, raw_bgr, 0.0
         t_prep = time.perf_counter() - t0
         h, w = clean_img.shape[:2]
 
@@ -555,7 +573,8 @@ class VietOCREngine:
             if is_stamp_noise_box(box, color_img, picture_bboxes):
                 continue
             crop_test = warp_crop(body_clean, box)
-            if int(crop_test.min()) < 175:
+            dark_min = int(crop_test.max(axis=2).min()) if crop_test.ndim == 3 else int(crop_test.min())
+            if dark_min < 185:
                 kept_boxes.append(box)
                 if bh_len < 90:
                     heights.append(bh_len)

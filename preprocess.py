@@ -148,8 +148,10 @@ def warp_crop(img_bgr: np.ndarray, box: np.ndarray) -> np.ndarray:
 
 
 def ink_mask(crop_bgr: np.ndarray, min_contrast: int = 32, max_dark_min: int = 198) -> np.ndarray:
-    """Mặt nạ nhị phân các nét mực thật trong ảnh đã làm sạch, loại bỏ chấm bụi < 5px."""
-    g = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY) if crop_bgr.ndim == 3 else crop_bgr
+    """Mặt nạ nhị phân các nét mực thật (dùng kênh max(B,G,R) để hoạt động chính xác trên cả ảnh đã
+    khử nền lẫn ảnh màu gốc khi chạy --no-preprocess), loại bỏ chấm bụi < 5px.
+    """
+    g = crop_bgr.max(axis=2) if crop_bgr.ndim == 3 else crop_bgr
     if g.size == 0:
         return np.zeros_like(g)
     if int(g.max()) - int(g.min()) < min_contrast or int(g.min()) > max_dark_min:
